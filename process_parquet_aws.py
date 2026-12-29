@@ -184,8 +184,10 @@ def _process_batch(batch_data):
         record_map[deid_key] = (note_csn_id, bdsp_patient_id, bdsp_encounter_id, shifted_contact_date)
         shift_map[deid_key] = shift_days
         if _names:
-            _philter_instance.known_names[deid_key] = [str(n) for n in _names
-                                                       if n and len(str(n).strip()) >= 3]
+            # A name field may hold several candidates separated by ';' (e.g. names extracted from the notes
+            # themselves when the source delivered none). Each candidate is matched on its own.
+            _philter_instance.known_names[deid_key] = [w.strip() for n in _names if n
+                                                       for w in str(n).split(";") if len(w.strip()) >= 3]
 
     if not texts_dict:
         return [], status_records
