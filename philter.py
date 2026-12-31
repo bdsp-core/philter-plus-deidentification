@@ -128,6 +128,51 @@ def _near_report_word(w, index):
 _NUMBERED_EPONYMS = {"chiari", "fazekas", "fisher", "koos", "knosp", "simpson", "spetzler", "hess"}
 _CTX_TYPE_NUMBER = re.compile(r"^\s*\(?\s*(?:type\s+|grade\s+|score\s+(?:of\s+)?)?(?:[IV]{1,3}|[0-5](?:\.5)?)\b", re.I)
 
+# --- job-12: protected multi-part eponyms -------------------------------------------------------
+# A hyphenated eponym ("Lennox-Gastaut", "Landau-Kleffner") or an eponym with its clinical noun
+# ("Dravet syndrome", "Rasmussen encephalitis") is nobody's name, but its distinctive component is
+# an out-of-vocabulary Capitalized token the tagger surrogates into a fake surname ("Lennox-Alguire").
+# The word-level put-back cannot rescue it: the PHRASE, not the word, is what is safe. These are
+# matched as WHOLE phrases and their span kept; a solitary component in personal context ("Dr.
+# Gastaut") is not matched here and is still scrubbed. List: filters/whitelists/eponym_phrases.json.
+_EPONYM_ACCENTS = {"a": "a\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5", "e": "e\u00e8\u00e9\u00ea\u00eb",
+                   "i": "i\u00ec\u00ed\u00ee\u00ef", "o": "o\u00f2\u00f3\u00f4\u00f5\u00f6",
+                   "u": "u\u00f9\u00fa\u00fb\u00fc", "c": "c\u00e7", "n": "n\u00f1", "y": "y\u00fd\u00ff"}
+# between two tokens: an optional possessive, then a real separator (hyphen/dash OR whitespace).
+_EPONYM_SEP = r"(?:['\u2019]s)?(?:[ \t]*[-\u2010-\u2015\u2212][ \t]*|[ \t]+)"
+
+
+def _eponym_token_pattern(tok):
+    """A single token as an accent-tolerant regex fragment ('barre' also matches 'barre\u0301')."""
+    out = []
+    for ch in tok.lower():
+        cls = _EPONYM_ACCENTS.get(ch)
+        out.append("[" + cls + "]" if cls else re.escape(ch))
+    return "".join(out)
+
+
+def _compile_eponym_regex(phrases):
+    alts = []
+    for p in phrases:
+        toks = [t for t in re.split(r"[ \t\-\u2010-\u2015\u2212]+", str(p).strip().lower()) if t]
+        if not toks:
+            continue
+        alts.append(_EPONYM_SEP.join(_eponym_token_pattern(t) for t in toks))
+    if not alts:
+        return None
+    alts.sort(key=len, reverse=True)   # longest first: "wolff-parkinson-white" wins over any prefix
+    return re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(alts) + r")(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _load_eponym_phrases(path):
+    try:
+        import json as _json
+        d = _json.loads(open(path, encoding="utf-8").read())
+        phrases = d.get("phrases", []) if isinstance(d, dict) else d
+        return _compile_eponym_regex(phrases)
+    except Exception:
+        return None
+
 
 def _is_medical_compound(w, vocabs, _depth=0, strict=False):
     """True for prefix + known word. strict (used for Capitalized tokens, which could be surnames)
@@ -1718,6 +1763,8 @@ class Philter:
             # these by default leaks a real name from any sentence without an honorific to veto on
             # ("Peter reports chest pain"), so they need POSITIVE clinical context to come back.
             self._safe_ambig_strict = _load("filters/whitelists/whitelist_medical_ambiguous_strict.json")
+            # job-12: whole-phrase eponym protection, compiled once (None if the list is absent).
+            self._eponym_rx = _load_eponym_phrases(_os.path.join(base, "filters/whitelists/eponym_phrases.json"))
             # English stopwords / function words are NEVER PHI, but the medical dictionary omits many
             # short ones ("of", "to", "in"); without this, a function word Philter mis-tags (e.g. the
             # "of" in an "X of Y" org pattern) falls through to the fake-name fallback ("of" -> "edele").
@@ -1878,6 +1925,14 @@ class Philter:
             # (Laboratory-developed -> Laboratory + developed) with the hyphen kept as punctuation.
             for m in re.finditer(r"[A-Za-z][A-Za-z0-9]*", txt):
                 _restore(m.group(0), m.start(), m.end())
+            # pass C (job-12): PROTECTED EPONYM PHRASES. Keep the whole multi-part eponym intact, so its
+            # out-of-vocabulary component ("Gastaut", "Kleffner") cannot be surrogated into a fake surname.
+            # Marking the span safe is sufficient: known_spans (injected real names) is resolved BEFORE
+            # safe_char in the assembly below, so this can never re-expose a real patient/provider name.
+            _epo_rx = getattr(self, "_eponym_rx", None)
+            if _epo_rx is not None:
+                for m in _epo_rx.finditer(txt):
+                    safe_char.update(range(m.start(), m.end()))
             # clinical-ratio / genomic / age "safe" regexes -> keep (BP 152/64, 15q11.2, 66F...)
             for _rx in getattr(self, "_safe_rx", []):
                 for m in _rx.finditer(txt):
