@@ -15,3 +15,7 @@ test_output_*.txt
 
 # Claude internal
 .claude/
+
+# Local virtualenvs - build your own from requirements.txt
+.venv/
+venv/
